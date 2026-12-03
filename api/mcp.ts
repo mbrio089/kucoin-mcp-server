@@ -22,6 +22,17 @@ function debugLog(...args: any[]): void {
   if (DEBUG) console.log(...args);
 }
 
+const isPresent = (v: unknown) => v !== undefined && v !== null && v !== "";
+
+// KuCoin's funding endpoints take millisecond timestamps, while callers often
+// send Unix seconds. Anything below 1e11 (March 1973 in ms) is read as seconds.
+function toEpochMillis(value: unknown): number | undefined {
+  if (!isPresent(value)) return undefined;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`Invalid timestamp: ${JSON.stringify(value)}`);
+  return Math.trunc(n < 1e11 ? n * 1000 : n);
+}
+
 // KuCoin Futures API client adapted for Vercel Edge Runtime
 class KuCoinFuturesClient {
   private apiKey: string;
@@ -276,11 +287,37 @@ class KuCoinFuturesClient {
     return this.makeRequest("GET", `/api/v1/funding-rate/${symbol}/current`);
   }
 
-  async getFundingHistory(symbol: string, from?: number, to?: number): Promise<any> {
-    let endpoint = `/api/v1/contract/funding-fees?symbol=${symbol}`;
-    if (from) endpoint += `&from=${from}`;
-    if (to) endpoint += `&to=${to}`;
-    return this.makeRequest("GET", endpoint);
+  // Settled funding fees of this account, one row per funding settlement
+  // (private endpoint). A positive `funding` value means the fee was received.
+  async getFundingHistory(
+    symbol: string,
+    opts: { startAt?: number; endAt?: number; reverse?: any; offset?: number; forward?: any; maxCount?: number } = {}
+  ): Promise<any> {
+    if (!symbol) throw new Error("getFundingHistory: symbol is required");
+    const params = new URLSearchParams();
+    params.append("symbol", symbol);
+    const startAt = toEpochMillis(opts.startAt);
+    const endAt = toEpochMillis(opts.endAt);
+    if (startAt !== undefined) params.append("startAt", startAt.toString());
+    if (endAt !== undefined) params.append("endAt", endAt.toString());
+    if (isPresent(opts.reverse)) params.append("reverse", String(isTrueish(opts.reverse)));
+    if (isPresent(opts.offset)) params.append("offset", String(opts.offset));
+    if (isPresent(opts.forward)) params.append("forward", String(isTrueish(opts.forward)));
+    if (isPresent(opts.maxCount)) params.append("maxCount", String(opts.maxCount));
+    return this.makeRequest("GET", `/api/v1/funding-history?${params.toString()}`);
+  }
+
+  // Public funding rate of a contract at each settlement time. KuCoin requires
+  // both bounds, so a missing one defaults to "now" / seven days before `to`.
+  async getFundingRateHistory(symbol: string, from?: number, to?: number): Promise<any> {
+    if (!symbol) throw new Error("getFundingRateHistory: symbol is required");
+    const toMs = toEpochMillis(to) ?? Date.now();
+    const fromMs = toEpochMillis(from) ?? toMs - 7 * 24 * 60 * 60 * 1000;
+    const params = new URLSearchParams();
+    params.append("symbol", symbol);
+    params.append("from", fromMs.toString());
+    params.append("to", toMs.toString());
+    return this.makeRequest("GET", `/api/v1/contract/funding-rates?${params.toString()}`);
   }
 
   async getAccountFutures(currency: string = "USDT"): Promise<any> {
@@ -722,7 +759,45 @@ const allTools = [
   },
   {
     name: "getFundingHistory",
-    description: "Get funding rate history for a symbol",
+    description: "Get this account's settled funding fees for a symbol, one entry per funding payment (timePoint, fundingRate, markPrice, positionQty, positionCost, funding, settleCurrency). A positive funding value was received, a negative one was paid. Returns 10 entries by default; use maxCount and offset to page while hasMore is true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        symbol: {
+          type: "string",
+          description: "Trading symbol (e.g., XBTUSDTM)"
+        },
+        startAt: {
+          type: "number",
+          description: "Start time (Unix timestamp in milliseconds)"
+        },
+        endAt: {
+          type: "number",
+          description: "End time (Unix timestamp in milliseconds)"
+        },
+        maxCount: {
+          type: "number",
+          description: "Maximum number of entries to return (default 10)"
+        },
+        offset: {
+          type: "number",
+          description: "Paging offset: the id of the last entry of the previous page"
+        },
+        forward: {
+          type: "boolean",
+          description: "Paging direction relative to offset (default true)"
+        },
+        reverse: {
+          type: "boolean",
+          description: "Sort order of the returned entries (default true)"
+        }
+      },
+      required: ["symbol"]
+    }
+  },
+  {
+    name: "getFundingRateHistory",
+    description: "Get the public funding rate of a symbol at each settlement time within a time range (defaults to the last 7 days)",
     inputSchema: {
       type: "object",
       properties: {
@@ -732,11 +807,11 @@ const allTools = [
         },
         from: {
           type: "number",
-          description: "Start timestamp (Unix timestamp)"
+          description: "Start time (Unix timestamp in milliseconds)"
         },
         to: {
           type: "number",
-          description: "End timestamp (Unix timestamp)"
+          description: "End time (Unix timestamp in milliseconds)"
         }
       },
       required: ["symbol"]
@@ -1632,7 +1707,17 @@ async function executeToolCall(client: KuCoinFuturesClient, name: string, args: 
     case 'getFundingRate':
       return await client.getFundingRate(normalizedArgs.symbol);
     case 'getFundingHistory':
-      return await client.getFundingHistory(normalizedArgs.symbol, normalizedArgs.from, normalizedArgs.to);
+      // `from`/`to` are accepted as aliases: the tool advertised them before.
+      return await client.getFundingHistory(normalizedArgs.symbol, {
+        startAt: normalizedArgs.startAt ?? normalizedArgs.from,
+        endAt: normalizedArgs.endAt ?? normalizedArgs.to,
+        reverse: normalizedArgs.reverse,
+        offset: normalizedArgs.offset,
+        forward: normalizedArgs.forward,
+        maxCount: normalizedArgs.maxCount,
+      });
+    case 'getFundingRateHistory':
+      return await client.getFundingRateHistory(normalizedArgs.symbol, normalizedArgs.from, normalizedArgs.to);
     
     // Account Information Tools
     case 'getAccountFutures':
