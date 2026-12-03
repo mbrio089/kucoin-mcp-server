@@ -29,7 +29,7 @@ A production-ready **Model Context Protocol (MCP) Server** for KuCoin Futures AP
 | **Market Data** (5) | `getSymbols`, `getTicker`, `getOrderBook`, `getKlines`, `getSymbolDetail` | Real-time market data and contract specifications |
 | **Order Management** (8) | `addOrder`, `cancelOrder`, `cancelAllOrders`, `getOrders`, `getOrderById`, `addStopOrder`, `getOpenOrders`, `getFills` | Complete order lifecycle management |
 | **Position Management** (4) | `getPositions`, `getPosition`, `modifyMargin`, `getPositionsHistory` | Position monitoring and management |
-| **Funding** (2) | `getFundingRate`, `getFundingHistory` | Funding rate information |
+| **Funding** (3) | `getFundingRate`, `getFundingHistory`, `getFundingRateHistory` | Funding rates and settled funding fees |
 | **Account** (1) | `getAccountFutures` | Account overview and balances |
 
 ### **Key Capabilities**
@@ -256,7 +256,8 @@ Authorization: Bearer your-auth-key
 <summary><strong>Additional Tools (3)</strong></summary>
 
 - **`getFundingRate`** - Current funding rates
-- **`getFundingHistory`** - Historical funding rate data
+- **`getFundingHistory`** - Settled funding fees of the account, one entry per funding payment
+- **`getFundingRateHistory`** - Public funding rate at each settlement time
 - **`getAccountFutures`** - Account overview and balances
 
 </details>

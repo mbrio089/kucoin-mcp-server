@@ -431,7 +431,7 @@ export async function checkBrainEntry(
 const BRAIN_READ_TOOLS = new Set([
   "getSymbols", "getTicker", "getOrderBook", "getKlines", "getSymbolDetail", "calculatePositionSize",
   "getOrders", "getOrderById", "getPositions", "getPosition", "getFundingRate", "getFundingHistory",
-  "getAccountFutures", "getOpenOrders", "getStopOrders", "getPositionsHistory", "getFills", "getRiskBudget",
+  "getFundingRateHistory", "getAccountFutures", "getOpenOrders", "getStopOrders", "getPositionsHistory", "getFills", "getRiskBudget",
 ]);
 
 // Tool-surface policy for the brain key. Runs before the regular per-tool

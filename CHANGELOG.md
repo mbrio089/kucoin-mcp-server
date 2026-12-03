@@ -1,5 +1,12 @@
 # Changelog
 
+## Funding history fix (2026-12-03)
+
+- `getFundingHistory` called `/api/v1/contract/funding-fees`, a path KuCoin does not serve, so every call failed. It now reads the account's settled funding fees per payment from `/api/v1/funding-history` and supports `startAt`, `endAt`, `maxCount`, `offset`, `forward` and `reverse`. The former `from`/`to` arguments still work as aliases of `startAt`/`endAt`.
+- New tool `getFundingRateHistory` for the public funding rate at each settlement time (`/api/v1/contract/funding-rates`); the range defaults to the last 7 days. Readable with the brain key.
+- Both tools accept timestamps in seconds or milliseconds and send milliseconds to KuCoin.
+- Test: `node --experimental-strip-types --import ./test/ts-resolve.mjs test/funding.mjs`.
+
 ## Brain risk gateway (2026-11-05)
 
 - New restricted key `MCP_BRAIN_KEY` (role `brain`) for the autonomous Hermes futures agent. The brain may read everything, open entries only via `addStopOrder` with clientOid `hx_…` (experiments `hx_x_…`), exit only with reduceOnly/closeOrder against an open position, cancel only its own orders, and cancel a protective stop only while an equal-or-tighter stop still covers the position. `cancelAllOrders` is not available to it.
