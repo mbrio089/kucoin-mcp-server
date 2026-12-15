@@ -488,6 +488,15 @@ export function derivedOid(tag: string, symbol: string, now: number = Date.now()
 
 const sideOfExit = (long: boolean) => (long ? "sell" : "buy");
 
+// KuCoin: remark may only contain letters, digits, '_' and '-' (code 100001), max 100 chars.
+export function safeRemark(v: unknown, max = 100): string {
+  return String(v ?? "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, max);
+}
+// Take-profit note on the entry order: TP_<price with 'd' for the decimal point>, e.g. TP_602d72.
+export function tpNote(price: string): string {
+  return `TP_${price.replace(".", "d")}`;
+}
+
 async function takeProfitLimit(
   client: BrainOrderClient, symbol: string, long: boolean, price: number, size: number,
   tick: number, remark: string, clientOid?: string,
@@ -499,7 +508,8 @@ async function takeProfitLimit(
     price: toTick(price, tick, long ? "down" : "up"),
     size, reduceOnly: true, timeInForce: "GTC", marginMode: "ISOLATED", positionSide: "BOTH",
   };
-  if (remark) order.remark = remark;
+  const r = safeRemark(remark);
+  if (r) order.remark = r;
   return client.addOrder(order);
 }
 
@@ -530,8 +540,12 @@ export async function placeBrainEntry(client: BrainOrderClient, params: any, siz
   const tp = sizing.takeProfit;
   delete params[tpKey];
   if (tp !== null) {
-    const note = `tp:${toTick(tp, sizing.tickSize, long ? "down" : "up")}`;
-    params.remark = hasVal(params.remark) ? `${String(params.remark).slice(0, 99 - note.length)} ${note}` : note;
+    const note = tpNote(toTick(tp, sizing.tickSize, long ? "down" : "up"));
+    const own = safeRemark(params.remark, 99 - note.length);
+    params.remark = own ? `${own}_${note}` : note;
+  } else if (hasVal(params.remark)) {
+    const own = safeRemark(params.remark);
+    if (own) params.remark = own; else delete params.remark;
   }
 
   const cleaned = sizing.positionOpenBefore ? [] : await cancelOrphanedExits(client, symbol);
@@ -556,11 +570,11 @@ export async function placeBrainEntry(client: BrainOrderClient, params: any, siz
   }
   const filled = Number(order?.filledSize) || 0;
   if (!order || order.isActive !== false) {
-    return result({ status: "pending", price: tp, reason: "entry still resting; place the take-profit as a reduce-only limit after the fill (remark of the entry carries tp:<price>)." });
+    return result({ status: "pending", price: tp, reason: "entry still resting; place the take-profit as a reduce-only limit after the fill (remark of the entry ends with TP_<price>, 'd' = decimal point)." });
   }
   if (!(filled > 0)) return result({ status: "not_placed", reason: "entry finished without a fill" });
   try {
-    const tpResp = await takeProfitLimit(client, symbol, long, tp, filled, sizing.tickSize, `tp-of:${params.clientOid}`.slice(0, 100));
+    const tpResp = await takeProfitLimit(client, symbol, long, tp, filled, sizing.tickSize, `tp-of_${params.clientOid}`);
     if (tpResp?.code === "200000") return result({ status: "placed", orderId: tpResp.data?.orderId, clientOid: tpResp.data?.clientOid, price: tp, size: filled });
     return result({ status: "failed", price: tp, error: tpResp?.msg ?? tpResp?.code, note: "the stop-loss still protects the position" });
   } catch (err: any) {
@@ -601,7 +615,8 @@ export async function placeBrainProtective(client: BrainOrderClient, params: any
       stop: long ? "down" : "up", stopPrice: toTick(sl, tick, long ? "up" : "down"),
       stopPriceType: params.stopPriceType || "MP", marginMode: "ISOLATED", positionSide: "BOTH",
     };
-    if (hasVal(params.remark)) stop.remark = params.remark;
+    const rem = safeRemark(params.remark);
+    if (rem) stop.remark = rem;
     if (close) stop.closeOrder = true; else { stop.size = size; stop.reduceOnly = true; }
     const r = await client.addOrder(stop);
     Object.assign(out, r);
@@ -612,7 +627,7 @@ export async function placeBrainProtective(client: BrainOrderClient, params: any
     const tpOid = sl === null ? params.clientOid : derivedOid("tp", symbol);
     try {
       const tpSize = size ?? Math.abs(Number(pos.currentQty));
-      const r = await takeProfitLimit(client, symbol, long, tp, tpSize, tick, String(params.remark ?? "").slice(0, 100), tpOid);
+      const r = await takeProfitLimit(client, symbol, long, tp, tpSize, tick, String(params.remark ?? ""), tpOid);
       if (sl === null) Object.assign(out, r);
       out.takeProfitOrder = r?.code === "200000"
         ? { status: "placed", orderId: r.data?.orderId, clientOid: r.data?.clientOid, price: tp }

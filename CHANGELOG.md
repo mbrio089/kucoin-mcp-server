@@ -1,5 +1,12 @@
 # Changelog
 
+## Brain: KuCoin-safe remarks (2026-12-15)
+
+- Cause: since the change above, every `hx_` entry with a take-profit was rejected by KuCoin with code 100001 ("remark can only contain numbers, letters, underscores and hyphens"): the gateway wrote `tp:<price>` (colon, dot, space) into the entry's `remark`, and `tp-of:<clientOid>` on the take-profit limit. First seen on a ZEC short at 19:12 UTC; no order reached the book.
+- The entry note is now `TP_<price>` with `d` for the decimal point (e.g. `TP_602d72`), appended as `<own remark>_TP_…` and always kept whole within 100 characters. The take-profit limit carries `tp-of_<clientOid>`.
+- Every remark the gateway sends for `hx_` orders (entry, replacement stop, take-profit) is cleaned: other characters become `_`, at most 100 characters.
+- The test mock now rejects invalid remarks like KuCoin does.
+
 ## Brain: take-profit and stop-loss never linked (2026-12-15)
 
 - Cause: on 13.12.2026 the take-profit of an EDEN long (`hx_…`) triggered, its market order got no fill ("No counterparty orders available within the price protection range"), and KuCoin cancelled the linked stop-loss of the `st-orders` bracket at the same moment. The position ran without a stop for 11 minutes (−2.87R instead of −1R or the take-profit).
