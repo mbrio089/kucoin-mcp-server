@@ -1,5 +1,13 @@
 # Changelog
 
+## Brain: take-profit and stop-loss never linked (2026-12-15)
+
+- Cause: on 13.12.2026 the take-profit of an EDEN long (`hx_…`) triggered, its market order got no fill ("No counterparty orders available within the price protection range"), and KuCoin cancelled the linked stop-loss of the `st-orders` bracket at the same moment. The position ran without a stop for 11 minutes (−2.87R instead of −1R or the take-profit).
+- `hx_` entries via `addStopOrder` now go to `st-orders` with the stop-loss only. The take-profit is a separate reduce-only GTC limit order (`hx_tp_<symbol>_<ts>`), placed by the gateway once the entry has finished filling (waits up to `BRAIN_TP_FILL_WAIT_MS`, default 3000 ms). The entry's `remark` carries `tp:<price>`. The response has `takeProfitOrder` with status `placed`, `pending` (limit entry still resting), `not_placed` (no fill) or `failed` (the stop-loss still protects the position).
+- `hx_` `addStopOrder` with `reduceOnly`/`closeOrder` used to post to `st-orders`, which executes a market order at once (SOL #281). It now places resting, unlinked orders on `/api/v1/orders`: the stop-loss as a stop-market trigger (rounded to the tick on the tighter side), the take-profit as a reduce-only limit. A stop already beyond the mark price is refused. Without a successful stop no take-profit is placed.
+- Before a new `hx_` entry on a symbol without a position, leftover `hx_` reduce-only orders and stops on that symbol are cancelled (best effort), so an old take-profit cannot act on the next position.
+- `ta_`/`pm_` behaviour is unchanged. Test: `node --experimental-strip-types --import ./test/ts-resolve.mjs test/brain-tpsl.mjs`.
+
 ## Funding history fix (2026-12-03)
 
 - `getFundingHistory` called `/api/v1/contract/funding-fees`, a path KuCoin does not serve, so every call failed. It now reads the account's settled funding fees per payment from `/api/v1/funding-history` and supports `startAt`, `endAt`, `maxCount`, `offset`, `forward` and `reverse`. The former `from`/`to` arguments still work as aliases of `startAt`/`endAt`.
