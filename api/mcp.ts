@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
   type Role, BRAIN_OID_PREFIX, BrainGatewayError, readBrainLimits, computeBrainState,
-  riskBudgetReport, checkBrainEntry, enforceBrainRole,
+  riskBudgetReport, checkBrainEntry, enforceBrainRole, placeBrainEntry, placeBrainProtective,
 } from "../lib/brainGateway";
 
 // Environment variables interface for Vercel
@@ -523,7 +523,7 @@ const allTools = [
   // Order Management Tools
   {
     name: "addOrder",
-    description: "Place a new futures order (limit or market). REQUIRED: symbol, side, type, marginMode, positionSide, and either riskPercentage (preferred — server computes size) or size. For limit orders, price is also required. Leverage is required when opening new positions or using ISOLATED margin mode. This is the primary tool for entering and exiting futures positions. NOTE: entry orders with a clientOid starting with 'ta_' MUST provide riskPercentage; their size is always computed server-side. Orders with a clientOid starting with 'pm_' (position manager) MUST set reduceOnly or closeOrder — they can only reduce risk.",
+    description: "Place a new futures order (limit or market). REQUIRED: symbol, side, type, marginMode, positionSide, and either riskPercentage (preferred — server computes size) or size. For limit orders, price is also required. Leverage is required when opening new positions or using ISOLATED margin mode. This is the primary tool for entering and exiting futures positions. NOTE: entry orders with a clientOid starting with 'ta_' MUST provide riskPercentage; their size is always computed server-side. Orders with a clientOid starting with 'pm_' (position manager) MUST set reduceOnly or closeOrder — they can only reduce risk. BRAIN ('hx_' clientOid): stop-loss and take-profit are never linked. An entry is sent with its stop-loss only; the take-profit is placed as a separate reduce-only GTC limit order once the entry has filled (see takeProfitOrder in the response). With reduceOnly/closeOrder the call places resting orders instead of executing: the stop-loss as a stop-market trigger, the take-profit as a reduce-only limit.",
     inputSchema: {
       type: "object",
       properties: {
@@ -837,7 +837,7 @@ const allTools = [
   // Advanced Order Management Tools
   {
     name: "addStopOrder",
-    description: "Place a take profit and/or stop loss order. REQUIRED: symbol, side, leverage (integer), stopPriceType ('MP' recommended), at least one trigger price, and exactly one quantity (riskPercentage preferred — server computes size — or size/qty/valueQty). For limit orders, also provide 'price'. This advanced order type automatically executes when price reaches specified trigger levels, providing risk management and profit-taking capabilities. NOTE: entry orders with a clientOid starting with 'ta_' MUST provide riskPercentage; their size is always computed server-side. Orders with a clientOid starting with 'pm_' (position manager) MUST set reduceOnly or closeOrder — they can only reduce risk.",
+    description: "Place a take profit and/or stop loss order. REQUIRED: symbol, side, leverage (integer), stopPriceType ('MP' recommended), at least one trigger price, and exactly one quantity (riskPercentage preferred — server computes size — or size/qty/valueQty). For limit orders, also provide 'price'. This advanced order type automatically executes when price reaches specified trigger levels, providing risk management and profit-taking capabilities. NOTE: entry orders with a clientOid starting with 'ta_' MUST provide riskPercentage; their size is always computed server-side. Orders with a clientOid starting with 'pm_' (position manager) MUST set reduceOnly or closeOrder — they can only reduce risk. BRAIN ('hx_' clientOid): stop-loss and take-profit are never linked. An entry is sent with its stop-loss only; the take-profit is placed as a separate reduce-only GTC limit order once the entry has filled (see takeProfitOrder in the response). With reduceOnly/closeOrder the call places resting orders instead of executing: the stop-loss as a stop-market trigger, the take-profit as a reduce-only limit.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -1652,6 +1652,9 @@ function formatToolCallSuccess(
 const isBrainEntry = (p: any) =>
   typeof p?.clientOid === "string" && BRAIN_OID_PREFIX.test(p.clientOid) && !isTrueish(p.reduceOnly) && !isTrueish(p.closeOrder);
 
+const isBrainProtective = (p: any) =>
+  typeof p?.clientOid === "string" && BRAIN_OID_PREFIX.test(p.clientOid) && (isTrueish(p.reduceOnly) || isTrueish(p.closeOrder));
+
 async function executeToolCall(client: KuCoinFuturesClient, name: string, args: any, role: Role = "admin") {
   // Normalize parameters from different MCP client formats
   const normalizedArgs = normalizeParameters(args) ?? {};
@@ -1730,8 +1733,12 @@ async function executeToolCall(client: KuCoinFuturesClient, name: string, args: 
       if (isBrainEntry(normalizedArgs)) {
         await enforceNoOppositeNetting(client, 'addStopOrder', normalizedArgs);
         const sizing = await checkBrainEntry(client, 'addStopOrder', normalizedArgs, limits);
-        const placed = await client.addStopOrder(normalizedArgs);
-        return placed && typeof placed === "object" ? { ...placed, brainGateway: sizing } : placed;
+        // Stop-loss attached, take-profit as a separate limit (never linked).
+        return await placeBrainEntry(client, normalizedArgs, sizing);
+      }
+      if (isBrainProtective(normalizedArgs)) {
+        // Resting, unlinked stop / take-profit on /api/v1/orders — never st-orders.
+        return await placeBrainProtective(client, normalizedArgs);
       }
       await enforceNoOppositeNetting(client, 'addStopOrder', normalizedArgs);
       await applyServerSideSizing(client, 'addStopOrder', normalizedArgs);

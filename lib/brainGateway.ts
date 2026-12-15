@@ -318,6 +318,9 @@ export function riskBudgetReport(state: BrainState, limits: BrainLimits) {
       "Long: triggerStopDownPrice (stop-loss) below entry is mandatory, triggerStopUpPrice (take-profit) optional. Short: the mirror image.",
       "Stop distance must be within [minStopPct, maxStopPct] of the entry price.",
       "Exits: addOrder/addStopOrder with reduceOnly or closeOrder against an open position.",
+      "Stop-loss and take-profit are never linked: an entry carries only its stop-loss; the take-profit becomes a separate reduce-only GTC limit order once the entry has filled (response field takeProfitOrder; 'pending' while a limit entry still rests).",
+      "addStopOrder with reduceOnly/closeOrder places resting orders on the book: the stop-loss as a stop-market trigger, the take-profit as a reduce-only limit. It never executes immediately; a stop already beyond the mark price is refused.",
+      "Before a new entry on a symbol without a position, leftover hx_ reduce-only orders on that symbol are cancelled.",
       "A protective stop can only be cancelled while another stop at least as tight still covers the position.",
     ],
   };
@@ -326,6 +329,7 @@ export function riskBudgetReport(state: BrainState, limits: BrainLimits) {
 export interface EntrySizing {
   size: number; riskUsdt: number; riskPct: number; stopPct: number; entryPrice: number; stopLoss: number;
   takeProfit: number | null; leverage: number; marginUsdt: number; experiment: boolean; openRiskAfterUsdt: number;
+  tickSize: number; positionOpenBefore: boolean;
 }
 
 // Validates an hx_* exposure-opening order and resolves its size. Mutates
@@ -425,7 +429,200 @@ export async function checkBrainEntry(
   return {
     size, riskUsdt, riskPct: (riskUsdt / state.equity) * 100, stopPct, entryPrice, stopLoss, takeProfit,
     leverage, marginUsdt, experiment, openRiskAfterUsdt: openRiskAfter,
+    tickSize: contract.tickSize, positionOpenBefore: state.positions.some((p) => p.symbol === symbol),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Order placement for the brain: stop-loss and take-profit are never linked.
+//
+// KuCoin's /api/v1/st-orders links the attached take-profit and stop-loss: when
+// one leg triggers, KuCoin cancels the other — even if the triggered market
+// order then fails ("No counterparty orders available within the price
+// protection range"). On 13.12.2026 that left an EDEN long without any stop
+// for 11 minutes. So:
+//   - an hx_ entry goes to st-orders with the stop-loss only;
+//   - the take-profit is a separate reduce-only GTC limit order on the book,
+//     placed once the entry has filled (a limit order cannot fail on price
+//     protection, and it cannot cancel the stop-loss);
+//   - an hx_ addStopOrder with reduceOnly/closeOrder (replacement stop, later
+//     take-profit) becomes resting orders on /api/v1/orders: the stop-loss a
+//     stop-market trigger, the take-profit a reduce-only limit. On st-orders
+//     such a call executed immediately (SOL #281).
+// ---------------------------------------------------------------------------
+
+export interface BrainOrderClient extends GatewayClient {
+  addOrder(params: any): Promise<any>;
+  addStopOrder(params: any): Promise<any>;
+  cancelOrder(orderId: string): Promise<any>;
+}
+
+const tpFillWaitMs = () => {
+  const v = Number((globalThis as any).process?.env?.BRAIN_TP_FILL_WAIT_MS);
+  return isFinite(v) && v >= 0 ? v : 3000;
+};
+const TP_POLL_MS = 500;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const hasVal = (v: unknown) => v !== undefined && v !== null && String(v) !== "";
+
+function decimals(step: number): number {
+  const s = String(step);
+  if (s.includes("e-")) return Number(s.split("e-")[1]);
+  return s.includes(".") ? s.split(".")[1].length : 0;
+}
+// Round to the contract tick; dir 'down' / 'up' / 'nearest'.
+export function toTick(price: number, tick: number, dir: "down" | "up" | "nearest" = "nearest"): string {
+  if (!(tick > 0)) return String(price);
+  const n = price / tick;
+  const k = dir === "down" ? Math.floor(n + 1e-9) : dir === "up" ? Math.ceil(n - 1e-9) : Math.round(n);
+  return (k * tick).toFixed(decimals(tick));
+}
+
+// clientOid for a derived order: hx_<tag>_<symbol>_<base36 ms>, at most 40 chars.
+export function derivedOid(tag: string, symbol: string, now: number = Date.now()): string {
+  const ts = now.toString(36);
+  const base = `hx_${tag}_`;
+  const room = 40 - base.length - 1 - ts.length;
+  return `${base}${symbol.slice(0, Math.max(1, room))}_${ts}`;
+}
+
+const sideOfExit = (long: boolean) => (long ? "sell" : "buy");
+
+async function takeProfitLimit(
+  client: BrainOrderClient, symbol: string, long: boolean, price: number, size: number,
+  tick: number, remark: string, clientOid?: string,
+): Promise<any> {
+  const order: any = {
+    clientOid: clientOid || derivedOid("tp", symbol),
+    symbol, side: sideOfExit(long), type: "limit",
+    // Round towards the entry: a tick earlier rather than a tick too far.
+    price: toTick(price, tick, long ? "down" : "up"),
+    size, reduceOnly: true, timeInForce: "GTC", marginMode: "ISOLATED", positionSide: "BOTH",
+  };
+  if (remark) order.remark = remark;
+  return client.addOrder(order);
+}
+
+// Brain-owned reduce-only orders left over on a symbol without a position
+// (take-profit limits, standalone stops). They would act on the next position.
+async function cancelOrphanedExits(client: BrainOrderClient, symbol: string): Promise<string[]> {
+  const out: string[] = [];
+  const [act, stp] = await Promise.all([
+    client.getOrders(symbol, "active", undefined, 100).catch(() => null),
+    client.getStopOrders(symbol, undefined, 200, 1).catch(() => null),
+  ]);
+  const items = [
+    ...((act?.code === "200000" && act.data?.items) || []),
+    ...((stp?.code === "200000" && stp.data?.items) || []),
+  ];
+  for (const o of items) {
+    if (o?.symbol !== symbol || o?.isActive === false || !isReduceLike(o)) continue;
+    if (!BRAIN_OID_PREFIX.test(String(o.clientOid || ""))) continue;
+    try { const r = await client.cancelOrder(String(o.id)); if (r?.code === "200000") out.push(String(o.id)); } catch { /* best effort */ }
+  }
+  return out;
+}
+
+export async function placeBrainEntry(client: BrainOrderClient, params: any, sizing: EntrySizing): Promise<any> {
+  const symbol = String(params.symbol);
+  const long = String(params.side).toLowerCase() === "buy";
+  const tpKey = long ? "triggerStopUpPrice" : "triggerStopDownPrice";
+  const tp = sizing.takeProfit;
+  delete params[tpKey];
+  if (tp !== null) {
+    const note = `tp:${toTick(tp, sizing.tickSize, long ? "down" : "up")}`;
+    params.remark = hasVal(params.remark) ? `${String(params.remark).slice(0, 99 - note.length)} ${note}` : note;
+  }
+
+  const cleaned = sizing.positionOpenBefore ? [] : await cancelOrphanedExits(client, symbol);
+
+  const placed = await client.addStopOrder(params);
+  const summary: any = { ...sizing, linkedTakeProfit: false };
+  delete summary.positionOpenBefore;
+  if (cleaned.length) summary.cancelledOrphanedExits = cleaned;
+  const result = (p: any) => (placed && typeof placed === "object" ? { ...placed, brainGateway: summary, takeProfitOrder: p } : placed);
+  if (tp === null) return result({ status: "none" });
+  const orderId = placed?.data?.orderId;
+  if (placed?.code !== "200000" || !orderId) return result({ status: "not_placed", reason: "entry was not accepted" });
+
+  // Wait briefly for the entry to finish (market/IOC: milliseconds).
+  let order: any = null;
+  const deadline = Date.now() + tpFillWaitMs();
+  for (;;) {
+    try { const r = await client.getOrderById(String(orderId)); if (r?.code === "200000") order = r.data; } catch { /* retry */ }
+    if (order && order.isActive === false) break;
+    if (Date.now() >= deadline) break;
+    await sleep(TP_POLL_MS);
+  }
+  const filled = Number(order?.filledSize) || 0;
+  if (!order || order.isActive !== false) {
+    return result({ status: "pending", price: tp, reason: "entry still resting; place the take-profit as a reduce-only limit after the fill (remark of the entry carries tp:<price>)." });
+  }
+  if (!(filled > 0)) return result({ status: "not_placed", reason: "entry finished without a fill" });
+  try {
+    const tpResp = await takeProfitLimit(client, symbol, long, tp, filled, sizing.tickSize, `tp-of:${params.clientOid}`.slice(0, 100));
+    if (tpResp?.code === "200000") return result({ status: "placed", orderId: tpResp.data?.orderId, clientOid: tpResp.data?.clientOid, price: tp, size: filled });
+    return result({ status: "failed", price: tp, error: tpResp?.msg ?? tpResp?.code, note: "the stop-loss still protects the position" });
+  } catch (err: any) {
+    return result({ status: "failed", price: tp, error: String(err?.message ?? err), note: "the stop-loss still protects the position" });
+  }
+}
+
+// hx_ addStopOrder with reduceOnly/closeOrder → resting, unlinked orders.
+export async function placeBrainProtective(client: BrainOrderClient, params: any): Promise<any> {
+  const symbol = String(params.symbol);
+  let posR: any, contractR: any;
+  try { [posR, contractR] = await Promise.all([client.getPositions(), client.getSymbols()]); }
+  catch (err: any) { refuse(`positions unreadable (${err?.message ?? err}); fail-closed.`); }
+  const pos = (ok(posR, "positions") || []).find((p: any) => p.symbol === symbol && Number(p.currentQty) !== 0);
+  if (!pos) refuse(`${symbol} has no open position to protect.`);
+  const long = Number(pos.currentQty) > 0;
+  const tick = Number((ok(contractR, "contracts") || []).find((c: any) => c.symbol === symbol)?.tickSize) || 0;
+  const close = truthy(params.closeOrder);
+  const size = close ? null : Number(params.size);
+  if (!close && !(size! > 0)) refuse("a reduce-only stop needs size (or closeOrder: true).");
+  const mark = Number(pos.markPrice);
+
+  const slRaw = long ? params.triggerStopDownPrice : params.triggerStopUpPrice;
+  const tpRaw = long ? params.triggerStopUpPrice : params.triggerStopDownPrice;
+  if (!hasVal(slRaw) && !hasVal(tpRaw)) refuse("no trigger price for this position's direction.");
+  const sl = hasVal(slRaw) ? Number(slRaw) : null;
+  const tp = hasVal(tpRaw) ? Number(tpRaw) : null;
+  if (sl !== null && (!isFinite(sl) || sl <= 0)) refuse(`invalid stop price ${slRaw}.`);
+  if (tp !== null && (!isFinite(tp) || tp <= 0)) refuse(`invalid take-profit price ${tpRaw}.`);
+  // A stop already beyond the mark would fill at once — that is a close, not a stop.
+  if (sl !== null && isFinite(mark) && mark > 0 && (long ? sl >= mark : sl <= mark))
+    refuse(`stop ${sl} is already beyond the mark price ${mark}; to exit now use addOrder with reduceOnly/closeOrder.`);
+
+  const out: any = { brainGateway: { mode: "unlinked", position: long ? "long" : "short", qty: Number(pos.currentQty) } };
+  if (sl !== null) {
+    const stop: any = {
+      clientOid: params.clientOid, symbol, side: sideOfExit(long), type: "market",
+      stop: long ? "down" : "up", stopPrice: toTick(sl, tick, long ? "up" : "down"),
+      stopPriceType: params.stopPriceType || "MP", marginMode: "ISOLATED", positionSide: "BOTH",
+    };
+    if (hasVal(params.remark)) stop.remark = params.remark;
+    if (close) stop.closeOrder = true; else { stop.size = size; stop.reduceOnly = true; }
+    const r = await client.addOrder(stop);
+    Object.assign(out, r);
+    out.stopOrder = { status: r?.code === "200000" ? "placed" : "failed", stopPrice: stop.stopPrice };
+    if (r?.code !== "200000") return out; // no take-profit without the stop
+  }
+  if (tp !== null) {
+    const tpOid = sl === null ? params.clientOid : derivedOid("tp", symbol);
+    try {
+      const tpSize = size ?? Math.abs(Number(pos.currentQty));
+      const r = await takeProfitLimit(client, symbol, long, tp, tpSize, tick, String(params.remark ?? "").slice(0, 100), tpOid);
+      if (sl === null) Object.assign(out, r);
+      out.takeProfitOrder = r?.code === "200000"
+        ? { status: "placed", orderId: r.data?.orderId, clientOid: r.data?.clientOid, price: tp }
+        : { status: "failed", price: tp, error: r?.msg ?? r?.code };
+    } catch (err: any) {
+      if (sl === null) throw err;
+      out.takeProfitOrder = { status: "failed", price: tp, error: String(err?.message ?? err) };
+    }
+  }
+  return out;
 }
 
 const BRAIN_READ_TOOLS = new Set([
