@@ -54,6 +54,11 @@ globalThis.fetch = async (url, init = {}) => {
   if ((p === "/api/v1/st-orders" || p === "/api/v1/orders") && method === "POST") {
     const body = JSON.parse(init.body);
     S.posts.push({ path: p, body });
+    // KuCoin rule (ZEC 15.12.2026, code 100001): remark only letters, digits, '_' and '-', max 100.
+    if ("remark" in body && !/^[A-Za-z0-9_-]{1,100}$/.test(String(body.remark))) {
+      S.badRemarks = (S.badRemarks || 0) + 1;
+      return ok(null, "100001");
+    }
     if (p === "/api/v1/st-orders") return ok({ orderId: "ENTRY_1", clientOid: body.clientOid });
     if (body.stop && S.rejectStop) return ok(null, "300000");
     if (!body.stop && S.rejectTp) return ok(null, "300000");
@@ -96,7 +101,8 @@ let r = await call("addStopOrder", ethLong());
 check("E1 Einstieg über st-orders", st().length === 1, S.posts);
 check("E1 Stop-Loss bleibt angehängt", st()[0]?.body.triggerStopDownPrice === "1960", st()[0]?.body);
 check("E1 kein verknüpftes Ziel an der Börse", st()[0] && !("triggerStopUpPrice" in st()[0].body), st()[0]?.body);
-check("E1 Ziel im Vermerk der Einstiegsorder", st()[0]?.body.remark === "tp:2080.00", st()[0]?.body);
+check("E1 Ziel im Vermerk der Einstiegsorder (KuCoin-tauglich)", st()[0]?.body.remark === "TP_2080d00", st()[0]?.body);
+check("E1 Vermerk der Ziel-Order KuCoin-tauglich", ords()[0]?.body.remark === "tp-of_hx_ETHUSDTM_long_1", ords()[0]?.body);
 const tp1 = ords()[0]?.body;
 check("E1 Ziel als Limit-Order", tp1?.type === "limit" && tp1?.side === "sell" && tp1?.price === "2080.00" && !tp1?.stop, tp1);
 check("E1 Ziel reduce-only, GTC, Größe = Fill", tp1?.reduceOnly === true && tp1?.timeInForce === "GTC" && tp1?.size === 37, tp1);
@@ -211,6 +217,29 @@ check("P8 Admin-Key: auch ruhender Stop", st().length === 0 && ords()[0]?.body.s
 reset(); ethPosLong();
 r = await call("addStopOrder", { clientOid: "pm_ETHUSDTM_sl_1", symbol: "ETHUSDTM", side: "sell", type: "market", closeOrder: true, leverage: 2, stopPriceType: "MP", triggerStopDownPrice: "1980" }, "adminkey");
 check("P9 pm_ unverändert über st-orders", st().length === 1 && ords().length === 0, S.posts);
+
+// E10 ZEC 15.12.: brain remark plus take-profit -> one valid remark, entry accepted
+reset();
+r = await call("addStopOrder", ethShort({ remark: "hx_x_rs_ETHUSDTM" }));
+check("E10 Brain-Vermerk + Ziel: Einstieg angenommen", r.body.data?.orderId === "ENTRY_1" && r.body.takeProfitOrder?.status === "placed" && !S.badRemarks, r.body);
+check("E10 Vermerk = eigener Text + TP_", st()[0]?.body.remark === "hx_x_rs_ETHUSDTM_TP_1920d00", st()[0]?.body);
+
+// E11 invalid characters in the brain's own remark are replaced, also without take-profit
+reset();
+r = await call("addStopOrder", ethLong({ triggerStopUpPrice: undefined, remark: "swing: 4h-Stop 47.623,1 (#1084)" }));
+check("E11 ungültige Zeichen ersetzt", st()[0]?.body.remark === "swing_4h-Stop_47_623_1_1084" && !S.badRemarks, st()[0]?.body);
+
+// E12 very long remark: take-profit note stays complete at the end, total <= 100
+reset();
+r = await call("addStopOrder", ethLong({ remark: "x".repeat(150) }));
+const rm = st()[0]?.body.remark || "";
+check("E12 langer Vermerk gekürzt, Ziel-Vermerk vollständig", rm.length <= 100 && rm.endsWith("_TP_2080d00") && !S.badRemarks, rm);
+
+// P10 replacement stop + take-profit with an invalid remark: both orders get a valid one
+reset(); ethPosLong();
+r = await call("addStopOrder", { clientOid: "hx_ETHUSDTM_sl_9", symbol: "ETHUSDTM", side: "sell", type: "market", size: 37, reduceOnly: true, leverage: 5, stopPriceType: "MP", triggerStopDownPrice: "1975", triggerStopUpPrice: "2100", remark: "trail: 4h close" });
+check("P10 Stop + Ziel trotz ungültigem Vermerk platziert", r.body.stopOrder?.status === "placed" && r.body.takeProfitOrder?.status === "placed" && !S.badRemarks, r.body);
+check("P10 Vermerk bereinigt", ords()[0]?.body.remark === "trail_4h_close" && ords()[1]?.body.remark === "trail_4h_close", ords().map((o) => o.body.remark));
 
 console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
 process.exit(failures ? 1 : 0);
